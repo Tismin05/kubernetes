@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -206,7 +207,7 @@ type PodVolumeClaims struct {
 	unboundClaimsImmediate []*v1.PersistentVolumeClaim
 	// unboundVolumesDelayBinding are PVs that belong to storage classes of the pod's unbound PVCs with delayed binding.
 	unboundVolumesDelayBinding map[string][]*v1.PersistentVolume
-	capacityIndex              func() (*storageCapacityIndex, error)
+	capacityLookup             *storageCapacityLookup
 }
 
 type volumeBinder struct {
@@ -835,10 +836,7 @@ func (b *volumeBinder) GetPodVolumeClaims(logger klog.Logger, pod *v1.Pod) (podV
 		podVolumeClaims.unboundVolumesDelayBinding[storageClassName] = pvs
 	}
 	if len(podVolumeClaims.unboundVolumesDelayBinding) > 0 {
-		classes := podVolumeClaims.unboundVolumesDelayBinding
-		podVolumeClaims.capacityIndex = sync.OnceValues(func() (*storageCapacityIndex, error) {
-			return b.buildStorageCapacityIndex(logger, classes)
-		})
+		podVolumeClaims.capacityLookup = &storageCapacityLookup{}
 	}
 	return podVolumeClaims, nil
 }
@@ -996,11 +994,77 @@ type storageCapacityIndex struct {
 	byClass map[string]*classStorageCapacities
 }
 
-func (b *volumeBinder) buildStorageCapacityIndex(logger klog.Logger, classes map[string][]*v1.PersistentVolume) (*storageCapacityIndex, error) {
-	capacities, err := b.csiStorageCapacityLister.List(labels.Everything())
-	if err != nil {
-		return nil, err
+type storageCapacityLookup struct {
+	index atomic.Pointer[storageCapacityIndex]
+
+	mu          sync.Mutex
+	loaded      bool
+	err         error
+	capacities  []*storagev1.CSIStorageCapacity
+	firstNode   *v1.Node
+	scanned     int
+	lastMatch   *storagev1.CSIStorageCapacity
+	lastRequest resource.Quantity
+}
+
+func (s *storageCapacityLookup) find(b *volumeBinder, logger klog.Logger, classes map[string][]*v1.PersistentVolume, className string, node *v1.Node, quantity resource.Quantity) (*storagev1.CSIStorageCapacity, error) {
+	if index := s.index.Load(); index != nil {
+		return index.find(className, node, quantity), nil
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index := s.index.Load(); index != nil {
+		return index.find(className, node, quantity), nil
+	}
+	if !s.loaded {
+		s.capacities, s.err = b.csiStorageCapacityLister.List(labels.Everything())
+		s.loaded = true
+		s.firstNode = node
+	}
+	if s.err != nil {
+		return nil, s.err
+	}
+	if len(s.capacities) == 0 {
+		s.capacities = nil
+		s.firstNode = nil
+		s.index.Store(&storageCapacityIndex{})
+		return nil, nil
+	}
+
+	// An earlier record that was too small stays too small for a larger
+	// request. Reuse the first match while it can still satisfy the request.
+	if s.firstNode == node && s.lastMatch != nil && s.lastMatch.StorageClassName == className &&
+		quantity.Cmp(s.lastRequest) >= 0 && capacitySufficient(s.lastMatch, quantity) {
+		return s.lastMatch, nil
+	}
+
+	// Allow early hits on the first node without indexing, while bounding the
+	// total scan work across its PVCs to one pass over the snapshot.
+	remaining := len(s.capacities) - s.scanned
+	if s.firstNode == node && remaining > 0 {
+		capacity, examined, complete := b.scanStorageCapacities(logger, s.capacities[:remaining], className, node, quantity)
+		s.scanned += examined
+		if capacity != nil {
+			s.lastMatch = capacity
+			s.lastRequest = quantity
+			return capacity, nil
+		}
+		if complete && remaining == len(s.capacities) {
+			return nil, nil
+		}
+	}
+
+	index := buildStorageCapacityIndex(logger, classes, s.capacities)
+	s.capacities = nil
+	s.firstNode = nil
+	s.lastMatch = nil
+	s.lastRequest = resource.Quantity{}
+	s.index.Store(index)
+	return index.find(className, node, quantity), nil
+}
+
+func buildStorageCapacityIndex(logger klog.Logger, classes map[string][]*v1.PersistentVolume, capacities []*storagev1.CSIStorageCapacity) *storageCapacityIndex {
 	index := &storageCapacityIndex{byClass: make(map[string]*classStorageCapacities, len(classes))}
 	order := 0
 	for _, capacity := range capacities {
@@ -1039,7 +1103,7 @@ func (b *volumeBinder) buildStorageCapacityIndex(logger klog.Logger, classes map
 			}
 		}
 	}
-	return index, nil
+	return index
 }
 
 func capacityIndexKeys(selector labels.Selector) (matchAll bool, key string, values []string, other bool) {
@@ -1134,37 +1198,57 @@ func (b *volumeBinder) hasEnoughCapacity(logger klog.Logger, provisioner string,
 		return true, nil, nil
 	}
 
-	if podVolumeClaims != nil && podVolumeClaims.capacityIndex != nil {
-		index, err := podVolumeClaims.capacityIndex()
-		if err != nil {
-			return false, nil, err
+	var found *storagev1.CSIStorageCapacity
+	if podVolumeClaims != nil && podVolumeClaims.capacityLookup != nil {
+		found, err = podVolumeClaims.capacityLookup.find(b, logger, podVolumeClaims.unboundVolumesDelayBinding, storageClass.Name, node, quantity)
+	} else {
+		var capacities []*storagev1.CSIStorageCapacity
+		capacities, err = b.csiStorageCapacityLister.List(labels.Everything())
+		if err == nil {
+			for _, capacity := range capacities {
+				if capacity.StorageClassName == storageClass.Name &&
+					capacitySufficient(capacity, quantity) &&
+					b.nodeHasAccess(logger, node, capacity) {
+					found = capacity
+					break
+				}
+			}
 		}
-		if found := index.find(storageClass.Name, node, quantity); found != nil {
-			return true, found, nil
-		}
-		logger.V(5).Info("Node has no accessible CSIStorageCapacity with enough capacity for PVC",
-			"node", klog.KObj(node), "PVC", klog.KObj(claim), "size", quantity, "storageClass", klog.KObj(storageClass))
-		return false, nil, nil
 	}
-
-	capacities, err := b.csiStorageCapacityLister.List(labels.Everything())
 	if err != nil {
 		return false, nil, err
 	}
-
-	for _, capacity := range capacities {
-		if capacity.StorageClassName == storageClass.Name &&
-			capacitySufficient(capacity, quantity) &&
-			b.nodeHasAccess(logger, node, capacity) {
-			return true, capacity, nil
-		}
+	if found != nil {
+		return true, found, nil
 	}
-
-	// TODO (?): this doesn't give any information about which pools where considered and why
-	// they had to be rejected. Log that above? But that might be a lot of log output...
 	logger.V(5).Info("Node has no accessible CSIStorageCapacity with enough capacity for PVC",
 		"node", klog.KObj(node), "PVC", klog.KObj(claim), "size", quantity, "storageClass", klog.KObj(storageClass))
 	return false, nil, nil
+}
+
+func (b *volumeBinder) scanStorageCapacities(logger klog.Logger, capacities []*storagev1.CSIStorageCapacity, className string, node *v1.Node, quantity resource.Quantity) (*storagev1.CSIStorageCapacity, int, bool) {
+capacitiesLoop:
+	for i, capacity := range capacities {
+		if capacity.StorageClassName != className || capacity.NodeTopology == nil {
+			continue
+		}
+		// Exact mismatches can be discarded without converting a selector.
+		for key, want := range capacity.NodeTopology.MatchLabels {
+			if got, exists := node.Labels[key]; !exists || got != want {
+				continue capacitiesLoop
+			}
+		}
+		if !capacitySufficient(capacity, quantity) {
+			continue
+		}
+		if b.nodeHasAccess(logger, node, capacity) {
+			return capacity, i + 1, true
+		}
+		// Exact labels already matched. Fall back to the index so an expression mismatch
+		// cannot lead to parsing the remaining selectors twice.
+		return nil, i + 1, false
+	}
+	return nil, len(capacities), true
 }
 
 func capacitySufficient(capacity *storagev1.CSIStorageCapacity, requestedQty resource.Quantity) bool {

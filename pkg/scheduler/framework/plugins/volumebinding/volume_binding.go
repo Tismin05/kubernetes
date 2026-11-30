@@ -377,7 +377,7 @@ func (pl *VolumeBinding) PreFilter(ctx context.Context, state fwk.CycleState, po
 			boundClaims:                podVolumeClaims.boundClaims,
 			unboundClaimsDelayBinding:  podVolumeClaims.unboundClaimsDelayBinding,
 			unboundVolumesDelayBinding: podVolumeClaims.unboundVolumesDelayBinding,
-			capacityIndex:              podVolumeClaims.capacityIndex,
+			capacityLookup:             podVolumeClaims.capacityLookup,
 		},
 	})
 	return nil, nil
@@ -573,6 +573,8 @@ func (pl *VolumeBinding) PreBind(ctx context.Context, cs fwk.CycleState, pod *v1
 	if err != nil {
 		return fwk.AsStatus(err)
 	}
+	// The capacity snapshot is only needed for filtering. Release it before waiting on volume provisioning.
+	s.podVolumeClaims = nil
 	if s.allBound {
 		// no need to bind volumes
 		return nil

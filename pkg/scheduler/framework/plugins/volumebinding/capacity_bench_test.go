@@ -1,8 +1,23 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package volumebinding
 
 import (
 	"fmt"
-	"sync"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -63,7 +78,13 @@ func TestStorageCapacityIndexAgreesWithScan(t *testing.T) {
 		Key: nodeLabelKey, Operator: metav1.LabelSelectorOpNotIn, Values: []string{"node-a"},
 	}}}
 	wide := makeCapacity("wide", waitClassWithProvisioner, nil, "7Gi", "")
-	caps := []*storagev1.CSIStorageCapacity{nilTopo, tooSmall, otherClass, specific, both, notIn, wide}
+	nodeA.Labels["pool"] = "blocked"
+	mixed := makeCapacity("mixed", waitClassWithProvisioner, nil, "5Gi", "")
+	mixed.NodeTopology = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+		{Key: nodeLabelKey, Operator: metav1.LabelSelectorOpIn, Values: []string{"node-a", "node-b"}},
+		{Key: "pool", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"blocked"}},
+	}}
+	caps := []*storagev1.CSIStorageCapacity{nilTopo, tooSmall, otherClass, mixed, specific, both, notIn, wide}
 	binder := &volumeBinder{
 		csiDriverLister: oneCSIDriverLister{driver: &storagev1.CSIDriver{
 			ObjectMeta: metav1.ObjectMeta{Name: provisioner},
@@ -73,10 +94,8 @@ func TestStorageCapacityIndexAgreesWithScan(t *testing.T) {
 	}
 	class := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: waitClassWithProvisioner}, Provisioner: provisioner}
 	claim := makeTestPVC("provisioned-pvc", "1Gi", "", pvcUnbound, "", "1", &waitClassWithProvisioner)
-	claims := &PodVolumeClaims{capacityIndex: sync.OnceValues(func() (*storageCapacityIndex, error) {
-		return binder.buildStorageCapacityIndex(logger, map[string][]*v1.PersistentVolume{class.Name: nil})
-	})}
-	for _, node := range []*v1.Node{nodeA, nodeB, nodeC} {
+	claims := &PodVolumeClaims{capacityLookup: &storageCapacityLookup{}, unboundVolumesDelayBinding: map[string][]*v1.PersistentVolume{class.Name: nil}}
+	for _, node := range []*v1.Node{nodeB, nodeA, nodeB, nodeC} {
 		_, linear, err := binder.hasEnoughCapacity(logger, provisioner, claim, class, node, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -133,9 +152,7 @@ func BenchmarkHasEnoughCapacity(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					var claims *PodVolumeClaims
 					if indexed {
-						claims = &PodVolumeClaims{capacityIndex: sync.OnceValues(func() (*storageCapacityIndex, error) {
-							return binder.buildStorageCapacityIndex(logger, classes)
-						})}
+						claims = &PodVolumeClaims{capacityLookup: &storageCapacityLookup{}, unboundVolumesDelayBinding: classes}
 					}
 					for _, node := range nodes {
 						ok, found, err := binder.hasEnoughCapacity(logger, provisioner, claim, class, node, claims)
